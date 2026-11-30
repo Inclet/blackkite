@@ -190,3 +190,22 @@ test('server field errors land on their inputs; config paths on the field or its
   expect(nested.placed.config).toEqual({ 'selectors.item': "Invalid CSS selector 'li['. Second." });
   expect(placeServerErrors([{ field: 'config.feed_url', message: 'is required' }], null).placed.config).toEqual({ [WHOLE_CONFIG]: 'This is required.' });
 });
+
+test('buildConfig strips seed placeholder and candidate_collectors from base', () => {
+  const rssFields = fieldsFor(TYPES, 'rss')!;
+  const seedBase = { placeholder: true, candidate_collectors: ['rss'] };
+  const { config, errors } = buildConfig(rssFields, { feed_url: 'https://example.org/feed/' }, seedBase);
+  expect(errors).toEqual({});
+  expect(config).not.toHaveProperty('placeholder');
+  expect(config).not.toHaveProperty('candidate_collectors');
+  expect(config.feed_url).toBe('https://example.org/feed/');
+});
+
+test('buildConfig keeps real config keys from base when no placeholder is present', () => {
+  const rssFields = fieldsFor(TYPES, 'rss')!;
+  const realBase = { feed_url: 'https://old.example/feed/', undescribed_extra: 'kept' };
+  const { config, errors } = buildConfig(rssFields, { feed_url: 'https://new.example/feed/' }, realBase);
+  expect(errors).toEqual({});
+  expect(config.feed_url).toBe('https://new.example/feed/');
+  expect(config.undescribed_extra).toBe('kept');
+});

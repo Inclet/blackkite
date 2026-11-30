@@ -235,6 +235,9 @@ export function buildConfig(
     return { config: {}, errors };
   }
   const config = structuredClone(base);
+  // Seed sources carry a placeholder marker; a config built from the form replaces it.
+  delete config.placeholder;
+  delete config.candidate_collectors;
   for (const f of fields) {
     const kind = fieldKind(f.kind);
     const raw = values[f.name];
