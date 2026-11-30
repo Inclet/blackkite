@@ -24,7 +24,7 @@ die() { echo "FAIL: $*" >&2; exit 1; }
 
 # get_container_ip CONTAINER NETWORK — print the container's IPv4 on NETWORK.
 get_container_ip() {
-  docker inspect -f "{{(index .NetworkSettings.Networks \"$2\").IPAddress}}" "$1"
+  docker inspect --type container -f "{{(index .NetworkSettings.Networks \"$2\").IPAddress}}" "$1"
 }
 
 # http_request LABEL CONTAINER URL [EXTRA_CURL_ARGS...]
@@ -67,7 +67,9 @@ NET="${PROJECT}-trusted"
 EDGE_NET="${PROJECT}-edge"
 PROXY_NAME="${PROJECT}-proxy"
 ECHO_NAME="${PROJECT}-echo"
-TRUSTED_NAME="${PROJECT}-trusted"
+TRUSTED_NAME="${PROJECT}-trusted-peer"
+UNTRUSTED_CID=""
+UNTRUSTED_HSTS_CID=""
 pass=0
 fail=0
 OUT=$(mktemp -d)
@@ -75,8 +77,16 @@ OUT=$(mktemp -d)
 # --- cleanup on exit --------------------------------------------------------
 
 cleanup() {
-  docker rm -f "$PROXY_NAME" "$ECHO_NAME" "$TRUSTED_NAME" 2>/dev/null || true
-  docker network rm "$NET" "$EDGE_NET" 2>/dev/null || true
+  local c net
+  for c in "$PROXY_NAME" "$ECHO_NAME" "$TRUSTED_NAME" \
+           "$UNTRUSTED_CID" "$UNTRUSTED_HSTS_CID"; do
+    [ -n "$c" ] && docker rm -f "$c" >/dev/null 2>&1 || true
+  done
+  for net in "$NET" "$EDGE_NET"; do
+    if ! docker network rm "$net" >/dev/null 2>&1; then
+      echo "warning: could not remove network $net" >&2
+    fi
+  done
   rm -rf "$OUT"
   echo "cleaned up containers, networks and temp files"
 }
@@ -125,12 +135,10 @@ cat > "$OUT/echo-caddyfile" <<'EOF'
 }
 EOF
 
-docker run -d --name "$ECHO_NAME" --network "$EDGE_NET" \
+docker run -d --name "$ECHO_NAME" --network "$EDGE_NET" --network-alias api \
   -v "$OUT/echo-caddyfile:/etc/caddy/Caddyfile:ro" \
   caddy:2.11.6-alpine >"$OUT/echo.log" 2>&1 \
   || die "could not start echo container"
-
-docker network connect --alias api "$EDGE_NET" "$ECHO_NAME" 2>/dev/null || true
 
 ECHO_IP=$(get_container_ip "$ECHO_NAME" "$EDGE_NET")
 [ -n "$ECHO_IP" ] || die "echo container has no IP on $EDGE_NET"
@@ -146,9 +154,14 @@ echo "== start proxy"
 docker run -d --name "$PROXY_NAME" \
   --network "$EDGE_NET" \
   -e BK_SITE_ADDRESS=":80" \
-  -e "BK_TRUSTED_PROXIES=$TRUSTED_SUBNET" \
+  -e "BK_TRUSTED_PROXIES=${BK_TRUSTED_PROXIES-$TRUSTED_SUBNET}" \
   --read-only --tmpfs /tmp:size=16m \
   --cap-drop ALL \
+  --cap-add NET_BIND_SERVICE \
+  --health-cmd 'wget -q -O /dev/null http://127.0.0.1:8099/healthz' \
+  --health-interval 2s \
+  --health-timeout 5s \
+  --health-retries 10 \
   blackkite-proxy:${BK_IMAGE_TAG:-local} >"$OUT/proxy.log" 2>&1 \
   || die "could not start proxy container"
 
@@ -162,11 +175,11 @@ echo "   proxy edge IP: $PROXY_EDGE_IP"
 # Wait for the proxy to be healthy.
 echo "== waiting for proxy health"
 for _ in $(seq 1 30); do
-  h=$(docker inspect -f '{{.State.Health.Status}}' "$PROXY_NAME" 2>/dev/null) || true
+  h=$(docker inspect --type container -f '{{.State.Health.Status}}' "$PROXY_NAME" 2>/dev/null) || true
   [ "$h" = "healthy" ] && break
   sleep 1
 done
-h=$(docker inspect -f '{{.State.Health.Status}}' "$PROXY_NAME" 2>/dev/null) || true
+h=$(docker inspect --type container -f '{{.State.Health.Status}}' "$PROXY_NAME" 2>/dev/null) || true
 if [ "$h" = "healthy" ]; then
   result PASS "proxy healthy" "$h"
 else
@@ -194,7 +207,7 @@ echo "-- (a) trusted XFF honoured"
 http_request "a_trusted" "$TRUSTED_NAME" "http://blackkite-proxy:80/api/healthz" \
   -H "X-Forwarded-For: 203.0.113.7" -H "X-Forwarded-Proto: https"
 trusted_xff=$(get_header "$OUT/a_trusted.headers" "x-echo-xff")
-if echo "$trusted_xff" | grep -q '203.0.113.7'; then
+if grep -q '203.0.113.7' <<<"$trusted_xff"; then
   result PASS "(a) trusted XFF: upstream sees 203.0.113.7" "$trusted_xff"
 else
   result FAIL "(a) trusted XFF: upstream does not see 203.0.113.7" "got: $trusted_xff"
@@ -218,7 +231,7 @@ untrusted_xff=$(get_header "$OUT/b_untrusted.headers" "x-echo-xff")
 
 b_pass=true
 # The forged address must NOT be present.
-if echo "$untrusted_xff" | grep -q '198.51.100.9'; then
+if grep -q '198.51.100.9' <<<"$untrusted_xff"; then
   result FAIL "(b) untrusted XFF: forged 198.51.100.9 passed through" "$untrusted_xff"
   b_pass=false
 else
@@ -226,7 +239,7 @@ else
 fi
 
 # The untrusted peer's real IP must BE present.
-if echo "$untrusted_xff" | grep -qF "$UNTRUSTED_IP"; then
+if grep -qF "$UNTRUSTED_IP" <<<"$untrusted_xff"; then
   result PASS "(b) untrusted XFF: upstream sees real peer IP $UNTRUSTED_IP" "$untrusted_xff"
 else
   result FAIL "(b) untrusted XFF: upstream does not see real peer IP $UNTRUSTED_IP" "got: $untrusted_xff"
@@ -269,7 +282,7 @@ http_request "d_token" "$TRUSTED_NAME" "http://blackkite-proxy:80/api/calendar.i
 redacted_found=false
 for _ in $(seq 1 10); do
   proxylog=$(docker logs "$PROXY_NAME" 2>&1) || die "could not read proxy logs"
-  if echo "$proxylog" | grep -qF 'token=[redacted]'; then
+  if grep -qF 'token=[redacted]' <<<"$proxylog"; then
     redacted_found=true
     break
   fi
@@ -278,7 +291,7 @@ done
 
 [ -n "$proxylog" ] || die "proxy log is empty"
 
-if echo "$proxylog" | grep -q 'secret123smoke'; then
+if grep -q 'secret123smoke' <<<"$proxylog"; then
   result FAIL "(d) token value 'secret123smoke' found in proxy logs" "not redacted"
   echo "--- proxy log tail ---" >&2
   echo "$proxylog" | tail -10 >&2
