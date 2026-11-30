@@ -4,21 +4,67 @@
 # with an echo upstream that reflects the X-Forwarded-For and X-Forwarded-Proto
 # it receives, and checks:
 #   (a) trusted-peer XFF passthrough (upstream sees the forwarded client IP)
-#   (b) untrusted-peer forged XFF stripped (upstream does NOT see the forged IP)
+#   (b) untrusted-peer forged XFF stripped (upstream sees untrusted peer's real IP)
 #   (c) HSTS only for forwarded HTTPS from a trusted peer, not from untrusted
 #   (d) token= values are redacted in proxy logs
 #
 # Run from the repo root:  deploy/smoke-shared-proxy.sh
 # Requires: docker with compose plugin, curl.
-set -uo pipefail
+#
+# Optional env vars:
+#   SMOKE_SUBNET      CIDR for the trusted network (e.g. 172.29.42.0/24).
+#                     If unset Docker picks one automatically.
+#   SMOKE_EDGE_SUBNET CIDR for the edge network. If unset Docker picks.
+set -euo pipefail
 cd "$(dirname "$0")/.."
 
-NET=bk-smoke-shared-$$
-PROJECT=bk-smoke-shared-$$
+# --- helpers ----------------------------------------------------------------
+
+die() { echo "FAIL: $*" >&2; exit 1; }
+
+# get_container_ip CONTAINER NETWORK — print the container's IPv4 on NETWORK.
+get_container_ip() {
+  docker inspect -f "{{(index .NetworkSettings.Networks \"$2\").IPAddress}}" "$1"
+}
+
+# http_request LABEL CONTAINER URL [EXTRA_CURL_ARGS...]
+# Runs curl inside CONTAINER (or --local to run on the host), captures status
+# code, headers and body in $OUT/{label}.{status,headers,body}. Dies unless 200.
+http_request() {
+  local label="$1" where="$2" url="$3"; shift 3
+  local status
+  if [ "$where" = "--local" ]; then
+    status=$(curl -sS -o "$OUT/${label}.body" -D "$OUT/${label}.headers" \
+      -w '%{http_code}' "$@" "$url") \
+      || die "$label: curl failed"
+  else
+    # Run curl from inside a container.  curlimages/curl has curl at /usr/bin/curl.
+    status=$(docker exec "$where" \
+      curl -sS -o "/tmp/${label}.body" -D "/tmp/${label}.headers" \
+      -w '%{http_code}' "$@" "$url") \
+      || die "$label: curl inside $where failed"
+    docker cp "$where:/tmp/${label}.headers" "$OUT/${label}.headers" 2>/dev/null \
+      || die "$label: could not copy response headers from $where"
+    docker cp "$where:/tmp/${label}.body" "$OUT/${label}.body" 2>/dev/null || true
+  fi
+  if [ "$status" != "200" ]; then
+    echo "--- $label: unexpected HTTP $status ---" >&2
+    cat "$OUT/${label}.headers" >&2 2>/dev/null || true
+    die "$label: expected HTTP 200, got $status"
+  fi
+}
+
+# get_header FILE HEADER — print the value of a response header (case-insensitive),
+# trimmed of trailing CR and leading/trailing whitespace. Empty if absent.
+get_header() {
+  grep -i "^${2}:" "$1" 2>/dev/null | head -1 | sed 's/^[^:]*: *//; s/\r$//; s/ *$//' || true
+}
+
+# --- names and temp dir -----------------------------------------------------
+
+PROJECT="bk-smoke-shared-$$"
+NET="${PROJECT}-trusted"
 EDGE_NET="${PROJECT}-edge"
-SUBNET_BASE="172.29.$((RANDOM % 200 + 10))"
-SUBNET="${SUBNET_BASE}.0/24"
-TRUSTED_IP="${SUBNET_BASE}.2"
 PROXY_NAME="${PROJECT}-proxy"
 ECHO_NAME="${PROJECT}-echo"
 TRUSTED_NAME="${PROJECT}-trusted"
@@ -26,9 +72,11 @@ pass=0
 fail=0
 OUT=$(mktemp -d)
 
+# --- cleanup on exit --------------------------------------------------------
+
 cleanup() {
-  docker rm -f "$PROXY_NAME" "$ECHO_NAME" "$TRUSTED_NAME" 2>/dev/null
-  docker network rm "$NET" "$EDGE_NET" 2>/dev/null
+  docker rm -f "$PROXY_NAME" "$ECHO_NAME" "$TRUSTED_NAME" 2>/dev/null || true
+  docker network rm "$NET" "$EDGE_NET" 2>/dev/null || true
   rm -rf "$OUT"
   echo "cleaned up containers, networks and temp files"
 }
@@ -39,11 +87,32 @@ result() {
   echo "$1 $2: $3"
 }
 
-echo "== setup: network $NET ($SUBNET)"
-docker network create --subnet="$SUBNET" "$NET" >"$OUT/net.log" 2>&1 \
-  || { echo "FAIL: could not create network $NET (see $OUT/net.log)"; exit 1; }
+# --- create networks --------------------------------------------------------
 
-# --- echo upstream: returns the X-Forwarded-For and X-Forwarded-Proto it receives ---
+echo "== setup: trusted network $NET"
+if [ -n "${SMOKE_SUBNET:-}" ]; then
+  docker network create --subnet="$SMOKE_SUBNET" "$NET" >"$OUT/net.log" 2>&1 \
+    || die "could not create network $NET with --subnet=$SMOKE_SUBNET (see $OUT/net.log)"
+else
+  docker network create "$NET" >"$OUT/net.log" 2>&1 \
+    || die "could not create network $NET (see $OUT/net.log)"
+fi
+TRUSTED_SUBNET=$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$NET") \
+  || die "could not inspect subnet of $NET"
+[ -n "$TRUSTED_SUBNET" ] || die "trusted network $NET has no subnet"
+echo "   trusted subnet: $TRUSTED_SUBNET"
+
+echo "== setup: edge network $EDGE_NET"
+if [ -n "${SMOKE_EDGE_SUBNET:-}" ]; then
+  docker network create --subnet="$SMOKE_EDGE_SUBNET" "$EDGE_NET" >"$OUT/edge.log" 2>&1 \
+    || die "could not create edge network $EDGE_NET with --subnet=$SMOKE_EDGE_SUBNET"
+else
+  docker network create "$EDGE_NET" >"$OUT/edge.log" 2>&1 \
+    || die "could not create edge network $EDGE_NET"
+fi
+
+# --- echo upstream: returns the X-Forwarded-For and X-Forwarded-Proto ------
+
 echo "== start echo upstream"
 cat > "$OUT/echo-caddyfile" <<'EOF'
 {
@@ -56,49 +125,65 @@ cat > "$OUT/echo-caddyfile" <<'EOF'
 }
 EOF
 
-docker run -d --name "$ECHO_NAME" --network "$NET" \
+docker run -d --name "$ECHO_NAME" --network "$EDGE_NET" \
   -v "$OUT/echo-caddyfile:/etc/caddy/Caddyfile:ro" \
-  caddy:2.11.6-alpine >"$OUT/echo.log" 2>&1
+  caddy:2.11.6-alpine >"$OUT/echo.log" 2>&1 \
+  || die "could not start echo container"
 
-# --- build and start the blackkite proxy with the shared override ---
+docker network connect --alias api "$EDGE_NET" "$ECHO_NAME" 2>/dev/null || true
+
+ECHO_IP=$(get_container_ip "$ECHO_NAME" "$EDGE_NET")
+[ -n "$ECHO_IP" ] || die "echo container has no IP on $EDGE_NET"
+echo "   echo IP: $ECHO_IP"
+
+# --- build and start the blackkite proxy -----------------------------------
+
 echo "== build proxy image"
 docker compose -f docker-compose.yml build proxy >"$OUT/build.log" 2>&1 \
-  || { echo "FAIL: proxy build failed (see $OUT/build.log)"; exit 1; }
-
-# The proxy needs two networks: the edge network (reaching the echo "api") and
-# the shared network (where the trusted peer lives). The untrusted peer uses
-# only the edge network, which is outside BK_TRUSTED_PROXIES.
-EDGE_SUBNET="172.30.251.0/24"
-PROXY_IP="172.30.251.10"
-docker network create --subnet="$EDGE_SUBNET" "$EDGE_NET" >"$OUT/edge.log" 2>&1
-
-docker network connect --alias api "$EDGE_NET" "$ECHO_NAME"
+  || die "proxy build failed (see $OUT/build.log)"
 
 echo "== start proxy"
 docker run -d --name "$PROXY_NAME" \
-  --network "$EDGE_NET" --ip "$PROXY_IP" \
+  --network "$EDGE_NET" \
   -e BK_SITE_ADDRESS=":80" \
-  -e "BK_TRUSTED_PROXIES=$SUBNET" \
+  -e "BK_TRUSTED_PROXIES=$TRUSTED_SUBNET" \
   --read-only --tmpfs /tmp:size=16m \
   --cap-drop ALL \
-  blackkite-proxy:${BK_IMAGE_TAG:-local} >"$OUT/proxy.log" 2>&1
+  blackkite-proxy:${BK_IMAGE_TAG:-local} >"$OUT/proxy.log" 2>&1 \
+  || die "could not start proxy container"
 
-docker network connect --alias blackkite-proxy "$NET" "$PROXY_NAME"
+docker network connect --alias blackkite-proxy "$NET" "$PROXY_NAME" \
+  || die "could not connect proxy to trusted network $NET"
+
+PROXY_EDGE_IP=$(get_container_ip "$PROXY_NAME" "$EDGE_NET")
+[ -n "$PROXY_EDGE_IP" ] || die "proxy has no IP on $EDGE_NET"
+echo "   proxy edge IP: $PROXY_EDGE_IP"
 
 # Wait for the proxy to be healthy.
 echo "== waiting for proxy health"
 for _ in $(seq 1 30); do
-  h=$(docker inspect -f '{{.State.Health.Status}}' "$PROXY_NAME" 2>/dev/null)
+  h=$(docker inspect -f '{{.State.Health.Status}}' "$PROXY_NAME" 2>/dev/null) || true
   [ "$h" = "healthy" ] && break
   sleep 1
 done
-h=$(docker inspect -f '{{.State.Health.Status}}' "$PROXY_NAME" 2>/dev/null)
-[ "$h" = "healthy" ] && result PASS "proxy healthy" "$h" || { result FAIL "proxy healthy" "${h:-no container}"; docker logs "$PROXY_NAME" 2>&1 | tail -20; }
+h=$(docker inspect -f '{{.State.Health.Status}}' "$PROXY_NAME" 2>/dev/null) || true
+if [ "$h" = "healthy" ]; then
+  result PASS "proxy healthy" "$h"
+else
+  docker logs "$PROXY_NAME" 2>&1 | tail -20 || true
+  die "proxy did not become healthy (status: ${h:-unknown})"
+fi
 
 # --- trusted container on the shared network (simulates the shared Caddy) ---
+
 echo "== start trusted proxy container"
-docker run -d --name "$TRUSTED_NAME" --network "$NET" --ip "$TRUSTED_IP" \
-  curlimages/curl:8.11.1 sleep 300 >"$OUT/trusted.log" 2>&1
+docker run -d --name "$TRUSTED_NAME" --network "$NET" \
+  curlimages/curl:8.11.1 sleep 300 >"$OUT/trusted.log" 2>&1 \
+  || die "could not start trusted container"
+
+TRUSTED_IP=$(get_container_ip "$TRUSTED_NAME" "$NET")
+[ -n "$TRUSTED_IP" ] || die "trusted container has no IP on $NET"
+echo "   trusted IP: $TRUSTED_IP"
 
 echo "== tests"
 
@@ -106,11 +191,9 @@ echo "== tests"
 #     X-Forwarded-Proto.  The echo upstream reflects what it received as
 #     X-Echo-Xff and X-Echo-Xfp response headers.
 echo "-- (a) trusted XFF honoured"
-trusted_resp=$(docker exec "$TRUSTED_NAME" curl -sI \
-  -H "X-Forwarded-For: 203.0.113.7" \
-  -H "X-Forwarded-Proto: https" \
-  "http://blackkite-proxy:80/api/healthz" 2>&1)
-trusted_xff=$(echo "$trusted_resp" | grep -i 'x-echo-xff' | tr -d '\r')
+http_request "a_trusted" "$TRUSTED_NAME" "http://blackkite-proxy:80/api/healthz" \
+  -H "X-Forwarded-For: 203.0.113.7" -H "X-Forwarded-Proto: https"
+trusted_xff=$(get_header "$OUT/a_trusted.headers" "x-echo-xff")
 if echo "$trusted_xff" | grep -q '203.0.113.7'; then
   result PASS "(a) trusted XFF: upstream sees 203.0.113.7" "$trusted_xff"
 else
@@ -118,21 +201,44 @@ else
 fi
 
 # (b) Untrusted XFF is replaced: a container NOT on the trusted subnet sends a
-#     forged header.  The echo upstream must NOT see the forged address.
+#     forged header.  The echo upstream must NOT see the forged address; it must
+#     see the untrusted peer's real IP instead.
 echo "-- (b) untrusted XFF replaced"
-untrusted_resp=$(docker run --rm --network "$EDGE_NET" curlimages/curl:8.11.1 \
-  curl -sI -H "X-Forwarded-For: 198.51.100.9" \
-  "http://${PROXY_IP}:80/api/healthz" 2>&1)
-untrusted_xff=$(echo "$untrusted_resp" | grep -i 'x-echo-xff' | tr -d '\r')
+# Start a short-lived untrusted container on the edge network.
+UNTRUSTED_CID=$(docker run -d --rm --network "$EDGE_NET" \
+  curlimages/curl:8.11.1 sleep 60) \
+  || die "could not start untrusted container"
+UNTRUSTED_IP=$(get_container_ip "$UNTRUSTED_CID" "$EDGE_NET")
+[ -n "$UNTRUSTED_IP" ] || die "untrusted container has no IP on $EDGE_NET"
+echo "   untrusted IP: $UNTRUSTED_IP"
+
+http_request "b_untrusted" "$UNTRUSTED_CID" "http://${PROXY_EDGE_IP}:80/api/healthz" \
+  -H "X-Forwarded-For: 198.51.100.9"
+untrusted_xff=$(get_header "$OUT/b_untrusted.headers" "x-echo-xff")
+
+b_pass=true
+# The forged address must NOT be present.
 if echo "$untrusted_xff" | grep -q '198.51.100.9'; then
   result FAIL "(b) untrusted XFF: forged 198.51.100.9 passed through" "$untrusted_xff"
+  b_pass=false
 else
-  result PASS "(b) untrusted XFF: forged header replaced" "$untrusted_xff"
+  result PASS "(b) untrusted XFF: forged 198.51.100.9 not in upstream header" "$untrusted_xff"
 fi
 
-# (c) HSTS from trusted X-Forwarded-Proto: https (reuse the trusted response).
+# The untrusted peer's real IP must BE present.
+if echo "$untrusted_xff" | grep -qF "$UNTRUSTED_IP"; then
+  result PASS "(b) untrusted XFF: upstream sees real peer IP $UNTRUSTED_IP" "$untrusted_xff"
+else
+  result FAIL "(b) untrusted XFF: upstream does not see real peer IP $UNTRUSTED_IP" "got: $untrusted_xff"
+  b_pass=false
+fi
+
+docker stop "$UNTRUSTED_CID" 2>/dev/null || true
+
+# (c) HSTS from trusted X-Forwarded-Proto: https.
 echo "-- (c) HSTS from trusted forwarded HTTPS"
-hsts_trusted=$(echo "$trusted_resp" | grep -i 'strict-transport-security' | tr -d '\r')
+# Trusted response was already fetched in (a).
+hsts_trusted=$(get_header "$OUT/a_trusted.headers" "strict-transport-security")
 if [ -n "$hsts_trusted" ]; then
   result PASS "(c) HSTS sent for trusted X-Forwarded-Proto: https" "$hsts_trusted"
 else
@@ -141,10 +247,13 @@ fi
 
 # HSTS must NOT appear for the same header from an untrusted peer.
 echo "-- (c) no HSTS from untrusted forwarded HTTPS"
-untrusted_hsts_resp=$(docker run --rm --network "$EDGE_NET" curlimages/curl:8.11.1 \
-  curl -sI -H "X-Forwarded-Proto: https" \
-  "http://${PROXY_IP}:80/api/healthz" 2>&1)
-hsts_untrusted=$(echo "$untrusted_hsts_resp" | grep -i 'strict-transport-security' | tr -d '\r')
+UNTRUSTED_HSTS_CID=$(docker run -d --rm --network "$EDGE_NET" \
+  curlimages/curl:8.11.1 sleep 60) \
+  || die "could not start untrusted HSTS container"
+http_request "c_untrusted_hsts" "$UNTRUSTED_HSTS_CID" "http://${PROXY_EDGE_IP}:80/api/healthz" \
+  -H "X-Forwarded-Proto: https"
+hsts_untrusted=$(get_header "$OUT/c_untrusted_hsts.headers" "strict-transport-security")
+docker stop "$UNTRUSTED_HSTS_CID" 2>/dev/null || true
 if [ -z "$hsts_untrusted" ]; then
   result PASS "(c) HSTS NOT sent for untrusted X-Forwarded-Proto: https" "correct"
 else
@@ -153,19 +262,39 @@ fi
 
 # (d) Token redaction in proxy logs.
 echo "-- (d) token redaction"
-docker exec "$TRUSTED_NAME" curl -s \
-  "http://blackkite-proxy:80/api/calendar.ics?token=secret123smoke" >/dev/null 2>&1
-sleep 1
-proxylog=$(docker logs "$PROXY_NAME" 2>&1)
+http_request "d_token" "$TRUSTED_NAME" "http://blackkite-proxy:80/api/calendar.ics?token=secret123smoke" \
+  -H "X-Forwarded-For: 203.0.113.7" -H "X-Forwarded-Proto: https"
+
+# The access log may be written asynchronously — poll briefly.
+redacted_found=false
+for _ in $(seq 1 10); do
+  proxylog=$(docker logs "$PROXY_NAME" 2>&1) || die "could not read proxy logs"
+  if echo "$proxylog" | grep -qF 'token=[redacted]'; then
+    redacted_found=true
+    break
+  fi
+  sleep 0.5
+done
+
+[ -n "$proxylog" ] || die "proxy log is empty"
+
 if echo "$proxylog" | grep -q 'secret123smoke'; then
   result FAIL "(d) token value 'secret123smoke' found in proxy logs" "not redacted"
+  echo "--- proxy log tail ---" >&2
+  echo "$proxylog" | tail -10 >&2
 else
-  if echo "$proxylog" | grep -q 'token=\[redacted\]'; then
-    result PASS "(d) token= redacted in proxy logs" "token=[redacted] present"
-  else
-    result PASS "(d) token value absent from proxy logs" "no token value leaked"
-  fi
+  result PASS "(d) raw token absent from proxy logs" "secret123smoke not found"
 fi
+
+if [ "$redacted_found" = true ]; then
+  result PASS "(d) token=[redacted] present in proxy logs" "redaction confirmed"
+else
+  result FAIL "(d) token=[redacted] NOT found in proxy logs" "redaction not working"
+  echo "--- proxy log tail ---" >&2
+  echo "$proxylog" | tail -10 >&2
+fi
+
+# --- summary ----------------------------------------------------------------
 
 echo
 echo "== $pass passed, $fail failed"
