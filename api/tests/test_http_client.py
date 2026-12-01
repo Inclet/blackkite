@@ -1,5 +1,7 @@
 """Collector HTTP client: UA, robots, delay, conditional GET, retry, limits. Offline."""
 
+import json
+
 import httpx
 import pytest
 
@@ -449,3 +451,121 @@ def test_robots_allowed_and_pace_for_requests_made_elsewhere():
     assert clock.sleeps == [3.0]
     c.pace(f"https://{H}/next", delay=3.0)
     assert clock.sleeps == [3.0, 3.0]
+
+
+# --- post_json ----------------------------------------------------------------
+
+
+def test_post_json_sends_json_body_and_merges_headers():
+    web = FakeWeb()
+    captured = []
+
+    def handler(req: httpx.Request):
+        captured.append(req)
+        return httpx.Response(200, text='{"ok": true}')
+
+    web.add(H, "/api/search", handler)
+    c = make_client(web)
+    resp = c.post_json(
+        f"https://{H}/api/search",
+        {"Countries": [2462], "PageIndex": 0},
+        {"X-Custom": "yes"},
+    )
+    assert resp.status == 200
+    assert resp.json() == {"ok": True}
+    req = captured[0]
+    assert req.headers["content-type"] == "application/json"
+    assert req.headers["x-custom"] == "yes"
+    assert "BlackkiteBot" in req.headers["user-agent"]
+    body = json.loads(req.content)
+    assert body == {"Countries": [2462], "PageIndex": 0}
+
+
+def test_post_json_robots_disallow_blocks_post():
+    web = FakeWeb()
+    web.add(
+        H,
+        "/robots.txt",
+        httpx.Response(200, text="User-agent: *\nDisallow: /api/\n"),
+    )
+    captured = []
+    web.add(H, "/api/search", lambda req: (captured.append(1), httpx.Response(200))[1])
+    c = make_client(web)
+    with pytest.raises(RobotsDisallowed):
+        c.post_json(f"https://{H}/api/search", {})
+    assert captured == []
+
+
+def test_post_json_urlsafety_blocks_private_ip():
+    web = FakeWeb()
+    c = make_client(web, resolver=lambda h, p: ["127.0.0.1"])
+    with pytest.raises(UnsafeURL):
+        c.post_json("https://intranet.example/api", {})
+    assert web.requests == []
+
+
+def test_post_json_rate_limiter_is_shared_with_get():
+    web = FakeWeb()
+    web.html(H, "/page", "hi")
+    web.add(H, "/api", httpx.Response(200, text="ok"))
+    clock = FakeClock()
+    c = make_client(web, clock, default_delay=10.0)
+    c.get(f"https://{H}/page")
+    c.post_json(f"https://{H}/api", {})
+    assert any(s >= 10.0 for s in clock.sleeps)
+
+
+def test_post_json_oversized_response_is_refused():
+    web = FakeWeb()
+    web.add(H, "/api", httpx.Response(200, content=b"x" * 2000))
+    c = make_client(web, max_bytes=1000)
+    with pytest.raises(ResponseTooLarge):
+        c.post_json(f"https://{H}/api", {})
+
+
+def test_post_json_retries_once_on_5xx_not_on_4xx():
+    web = FakeWeb()
+    calls_5xx = []
+
+    def flaky_5xx(req):
+        calls_5xx.append(1)
+        return httpx.Response(502)
+
+    web.add(H, "/api5", flaky_5xx)
+    c = make_client(web)
+    resp = c.post_json(f"https://{H}/api5", {})
+    assert resp.status == 502
+    assert len(calls_5xx) == 2
+
+    calls_4xx = []
+
+    def bad_req(req):
+        calls_4xx.append(1)
+        return httpx.Response(400)
+
+    web2 = FakeWeb()
+    web2.add(H, "/api4", bad_req)
+    c2 = make_client(web2)
+    resp2 = c2.post_json(f"https://{H}/api4", {})
+    assert resp2.status == 400
+    assert len(calls_4xx) == 1
+
+
+def test_post_json_never_caches():
+    web = FakeWeb()
+    call_count = []
+
+    def handler(req):
+        call_count.append(1)
+        return httpx.Response(
+            200,
+            text="ok",
+            headers={"etag": '"v1"', "content-type": "application/json"},
+        )
+
+    web.add(H, "/api", handler)
+    c = make_client(web)
+    c.post_json(f"https://{H}/api", {"q": 1})
+    c.post_json(f"https://{H}/api", {"q": 1})
+    assert len(call_count) == 2
+    assert c.cache.get(f"https://{H}/api") is None

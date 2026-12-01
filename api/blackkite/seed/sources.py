@@ -62,15 +62,24 @@ SEED_SOURCES: list[dict[str, Any]] = [
     },
     {
         "name": "UNGM",
-        "home_url": "https://ungm.org",
+        "home_url": "https://www.ungm.org",
         "publisher": "United Nations Global Marketplace",
         "kind": "original",
         "streams": ["tender"],
-        "collector_type": "html_list",
-        "config": _placeholder("html_list", "json_api"),
+        "collector_type": "custom",
+        "config": {
+            "collector": "ungm_notices",
+            "options": {
+                "countries": [2462],
+                "active_only": True,
+                "page_size": 15,
+                "max_pages": 10,
+            },
+        },
         "rate_limit": DEFAULT_RATE_LIMIT,
         "access_note": SAMPLE_RUN
-        + "Public notice pages with stable IDs; filter by beneficiary country.",
+        + "Public notice search via POST with anti-forgery token; "
+        "filter by beneficiary country.",
     },
     {
         "name": "BNR",

@@ -17,7 +17,7 @@ H = "events.example"
 CFG = {"collector": "jsonld_events", "options": {"list_url": f"https://{H}/kigali"}}
 
 
-SHIPPED = ["jsonld_events", "umucyo_awards", "umucyo_plans"]
+SHIPPED = ["jsonld_events", "umucyo_awards", "umucyo_plans", "ungm_notices"]
 
 
 def source(config=CFG) -> Source:

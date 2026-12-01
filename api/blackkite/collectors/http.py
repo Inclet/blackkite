@@ -361,6 +361,32 @@ class FetchClient:
             return FetchResponse(url, status, resp_headers, content)
         raise FetchError(f"too many redirects from {url}")
 
+    def post_json(
+        self,
+        url: str,
+        body: Any,
+        headers: dict[str, str] | None = None,
+        *,
+        delay: float | None = None,
+        max_bytes: int | None = None,
+    ) -> FetchResponse:
+        """POST *url* with a JSON body.  Same safety checks as ``get()`` (URL
+        guard, robots.txt, per-host rate limit, response size cap, one retry on
+        5xx) but never caches and never follows redirects.  Returns the response
+        even on 4xx/5xx so the caller can inspect the status."""
+        check_url(url)
+        if not self._robots_allow(url, delay):
+            raise RobotsDisallowed(f"robots.txt disallows {url}")
+        limit = self.max_bytes if max_bytes is None else min(max_bytes, self.max_bytes)
+        content = json.dumps(body).encode()
+        h: dict[str, str] = {"Content-Type": "application/json"}
+        if headers:
+            h.update(headers)
+        status, resp_headers, resp_content = self._send(
+            url, h, delay, limit, method="POST", content=content,
+        )
+        return FetchResponse(url, status, resp_headers, resp_content)
+
     def robots_allowed(self, url: str, delay: float | None = None) -> bool:
         """robots.txt verdict for ``url`` (fetched and cached as for ``get``). For
         collectors that fetch the page some other way (browser_list)."""
@@ -401,12 +427,18 @@ class FetchClient:
         headers: dict[str, str],
         delay: float | None,
         max_bytes: int | None = None,
+        *,
+        method: str = "GET",
+        content: bytes | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         host = self._host(url)
         for attempt in (0, 1):
             self._wait_turn(host, delay)
             try:
-                result = self._once(url, headers, max_bytes or self.max_bytes)
+                result = self._once(
+                    url, headers, max_bytes or self.max_bytes,
+                    method=method, content=content,
+                )
             except (httpx.ConnectError, httpx.ConnectTimeout) as e:
                 if attempt == 0:
                     self.sleep(self.retry_backoff)
@@ -423,22 +455,41 @@ class FetchClient:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _once(
-        self, url: str, headers: dict[str, str], max_bytes: int
+        self,
+        url: str,
+        headers: dict[str, str],
+        max_bytes: int,
+        *,
+        method: str = "GET",
+        content: bytes | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         self.requests_made += 1
         try:
-            return self._stream_once(url, headers, max_bytes)
+            return self._stream_once(
+                url, headers, max_bytes, method=method, content=content,
+            )
         except UnsafeURL:
             # Refused by the URL guard before anything was sent: not a request.
             self.requests_made -= 1
             raise
 
     def _stream_once(
-        self, url: str, headers: dict[str, str], max_bytes: int
+        self,
+        url: str,
+        headers: dict[str, str],
+        max_bytes: int,
+        *,
+        method: str = "GET",
+        content: bytes | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
+        if method not in ("GET", "POST"):
+            raise ValueError(f"unsupported method {method!r}")
         deadline = self.clock() + self.timeout * 3
         headers = {"Accept-Encoding": ACCEPT_ENCODING, **headers}
-        with self._client.stream("GET", url, headers=headers) as r:
+        kw: dict[str, Any] = {}
+        if content is not None:
+            kw["content"] = content
+        with self._client.stream(method, url, headers=headers, **kw) as r:
             declared = r.headers.get("content-length")
             if declared and declared.isdigit() and int(declared) > max_bytes:
                 raise ResponseTooLarge(f"{url} is {declared} bytes; limit {max_bytes}")
