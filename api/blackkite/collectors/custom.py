@@ -49,6 +49,7 @@ from blackkite.collectors.common import (
 from blackkite.collectors.http import FetchClient
 from blackkite.collectors.problems import ConfigInvalid, from_validation
 from blackkite.collectors.umucyo import UmucyoAwardsCollector, UmucyoPlansCollector
+from blackkite.collectors.ungm import UngmNoticesCollector
 
 # --- JSON-LD events ---------------------------------------------------------------------
 
@@ -324,6 +325,7 @@ CUSTOM_COLLECTORS: dict[str, type] = {
     JsonLdEventsCollector.name: JsonLdEventsCollector,
     UmucyoAwardsCollector.name: UmucyoAwardsCollector,
     UmucyoPlansCollector.name: UmucyoPlansCollector,
+    UngmNoticesCollector.name: UngmNoticesCollector,
     DemoFictionalCollector.name: DemoFictionalCollector,
 }
 # Collectors that exist only when BK_ENV=dev.
