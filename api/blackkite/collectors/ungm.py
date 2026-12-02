@@ -29,7 +29,7 @@ SEARCH_URL = f"{NOTICE_PAGE}/Search"
 
 _DEADLINE_RE = re.compile(
     r"(\d{2}-[A-Za-z]{3}-\d{4})\s+(\d{2}:\d{2})\s*"
-    r"\(GMT\s*([+-]?\d+(?:\.\d+)?)\)"
+    r"\(GMT\s*([+-]?)(\d{1,2})(?:[.:](\d{1,2}))?\)"
 )
 _PUBLISHED_FMT = "%d-%b-%Y"
 _MONTHS_EN = (
@@ -54,10 +54,17 @@ def parse_deadline(text: str | None) -> str | None:
     m = _DEADLINE_RE.search(text)
     if not m:
         return clean(text, 100)
-    date_str, time_str, offset_str = m.groups()
+    date_str, time_str, sign_str, hours_str, minutes_str = m.groups()
     try:
-        offset_hours = float(offset_str)
-        offset = timezone(timedelta(hours=offset_hours))
+        sign = -1 if sign_str == "-" else 1
+        h = int(hours_str)
+        if minutes_str is not None:
+            mins = int(minutes_str) * 10 if len(minutes_str) == 1 else int(minutes_str)
+        else:
+            mins = 0
+        if h > 14 or mins >= 60:
+            return clean(text, 100)
+        offset = timezone(timedelta(hours=h, minutes=mins) * sign)
         dt = datetime.strptime(f"{date_str} {time_str}", "%d-%b-%Y %H:%M")
         dt = dt.replace(tzinfo=offset)
         return dt.isoformat()
@@ -262,19 +269,15 @@ class UngmNoticesCollector:
 
             if resp.status in (301, 302, 303, 307, 308):
                 location = resp.headers.get("location", "")
-                log.error(
-                    "UNGM search redirected (HTTP %d) to %s; stopping",
-                    resp.status, location,
+                raise FetchError(
+                    f"UNGM search redirected (HTTP {resp.status}) to {location}"
                 )
-                break
 
             if resp.status != 200:
                 snippet = re.sub(r"\s+", " ", resp.text[:500]).strip()
-                log.warning(
-                    "UNGM search returned HTTP %d: %s; stopping",
-                    resp.status, snippet,
+                raise FetchError(
+                    f"UNGM search returned HTTP {resp.status}: {snippet}"
                 )
-                break
 
             tree = LexborHTMLParser(resp.text)
             rows = tree.css("div.tableRow.dataRow")
