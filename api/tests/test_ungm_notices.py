@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from blackkite.collectors.http import FetchError
 from blackkite.collectors.registry import build_collector, validate_config
 from blackkite.collectors.ungm import (
     UngmNoticesCollector,
@@ -99,7 +100,7 @@ def test_parse_deadline_zero_offset():
 
 
 def test_parse_deadline_half_hour_offset():
-    result = parse_deadline("01-Jan-2027 08:00 (GMT 5.50)")
+    result = parse_deadline("01-Jan-2027 08:00 (GMT 5.30)")
     assert result == "2027-01-01T08:00:00+05:30"
 
 
@@ -110,6 +111,41 @@ def test_parse_deadline_no_match_returns_cleaned():
 def test_parse_deadline_none_returns_none():
     assert parse_deadline(None) is None
     assert parse_deadline("") is None
+
+
+def test_parse_deadline_gmt_5_30_gives_plus_0530():
+    assert parse_deadline("09-Dec-2026 17:00 (GMT 5.30)") == "2026-12-09T17:00:00+05:30"
+
+
+def test_parse_deadline_gmt_5_45():
+    assert parse_deadline("01-Jan-2027 08:00 (GMT 5.45)") == "2027-01-01T08:00:00+05:45"
+
+
+def test_parse_deadline_gmt_negative_3_30():
+    assert parse_deadline("01-Jan-2027 12:00 (GMT -3.30)") == "2027-01-01T12:00:00-03:30"
+
+
+def test_parse_deadline_gmt_2_no_minutes():
+    assert parse_deadline("01-Jan-2027 08:00 (GMT 2)") == "2027-01-01T08:00:00+02:00"
+
+
+def test_parse_deadline_gmt_2_00():
+    assert parse_deadline("01-Jan-2027 08:00 (GMT 2.00)") == "2027-01-01T08:00:00+02:00"
+
+
+def test_parse_deadline_gmt_0_is_utc():
+    result = parse_deadline("01-Jan-2027 08:00 (GMT 0)")
+    assert result == "2027-01-01T08:00:00+00:00"
+
+
+def test_parse_deadline_single_digit_minutes_pads():
+    """'GMT 5.3' -> +05:30 (trailing zero dropped by UNGM)."""
+    assert parse_deadline("01-Jan-2027 08:00 (GMT 5.3)") == "2027-01-01T08:00:00+05:30"
+
+
+def test_parse_deadline_out_of_range_offset():
+    assert parse_deadline("01-Jan-2027 08:00 (GMT 15.00)") == "01-Jan-2027 08:00 (GMT 15.00)"
+    assert parse_deadline("01-Jan-2027 08:00 (GMT 5.61)") == "01-Jan-2027 08:00 (GMT 5.61)"
 
 
 # --- parse_published ----------------------------------------------------------
@@ -300,21 +336,16 @@ def test_paging_respects_max_pages():
     assert len(captured) == 1
 
 
-def test_400_response_stops_gracefully(caplog):
+def test_400_response_raises_fetch_error():
     """A 400 means the anti-forgery token was rejected."""
-    captured = []
-
     def search_handler(req: httpx.Request):
-        captured.append(req)
         return httpx.Response(400, text="Bad Request")
 
     web = ungm_web()
     web.add(H, "/Public/Notice/Search", search_handler)
     client = make_client(web)
-    items = build_collector("custom", client).fetch(source())
-    assert items == []
-    assert len(captured) == 1
-    assert "anti-forgery token" in caplog.text.lower() or "400" in caplog.text
+    with pytest.raises(FetchError, match="400"):
+        build_collector("custom", client).fetch(source())
 
 
 def test_missing_token_logs_error_and_returns_empty(caplog):
@@ -365,7 +396,7 @@ def test_format_dd_mon_yyyy():
 # --- error handling -----------------------------------------------------------
 
 
-def test_302_redirect_treated_as_failure(caplog):
+def test_302_redirect_raises_fetch_error():
     web = ungm_web()
 
     def redirect_handler(req: httpx.Request):
@@ -375,13 +406,11 @@ def test_302_redirect_treated_as_failure(caplog):
 
     web.add(H, "/Public/Notice/Search", redirect_handler)
     client = make_client(web)
-    items = build_collector("custom", client).fetch(source())
-    assert items == []
-    assert "302" in caplog.text
-    assert "/Home/InternalError" in caplog.text
+    with pytest.raises(FetchError, match="302"):
+        build_collector("custom", client).fetch(source())
 
 
-def test_non_200_logs_status_and_body_snippet(caplog):
+def test_non_200_raises_fetch_error():
     web = ungm_web()
 
     def error_handler(req: httpx.Request):
@@ -389,7 +418,39 @@ def test_non_200_logs_status_and_body_snippet(caplog):
 
     web.add(H, "/Public/Notice/Search", error_handler)
     client = make_client(web)
+    with pytest.raises(FetchError, match="403"):
+        build_collector("custom", client).fetch(source())
+
+
+def test_500_response_raises_fetch_error():
+    web = ungm_web()
+
+    def error_handler(req: httpx.Request):
+        return httpx.Response(500, text="Internal Server Error")
+
+    web.add(H, "/Public/Notice/Search", error_handler)
+    client = make_client(web)
+    with pytest.raises(FetchError, match="500"):
+        build_collector("custom", client).fetch(source())
+
+
+def test_transport_error_raises_fetch_error():
+    """A network error during the search POST surfaces as FetchError."""
+    web = ungm_web()
+
+    def exploding_handler(req: httpx.Request):
+        raise httpx.ConnectError("connection refused")
+
+    web.add(H, "/Public/Notice/Search", exploding_handler)
+    client = make_client(web)
+    with pytest.raises(FetchError):
+        build_collector("custom", client).fetch(source())
+
+
+def test_empty_search_result_returns_no_items():
+    """A valid empty result set (no data rows) returns [] without raising."""
+    empty_html = '<div class="tableContainer"><div class="tableRow headerRow">...</div></div>'
+    web = ungm_web(search_pages=[empty_html])
+    client = make_client(web)
     items = build_collector("custom", client).fetch(source())
     assert items == []
-    assert "403" in caplog.text
-    assert "Access Denied" in caplog.text
