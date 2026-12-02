@@ -1,6 +1,7 @@
 """ungm_notices custom collector. Offline: synthetic pages under tests/data/pages."""
 
 import json
+import logging
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -348,16 +349,15 @@ def test_400_response_raises_fetch_error():
         build_collector("custom", client).fetch(source())
 
 
-def test_missing_token_logs_error_and_returns_empty(caplog):
+def test_missing_token_raises_fetch_error():
     no_token_page = "<html><body><form></form></body></html>"
     web = ungm_web(token_page=no_token_page)
     captured = []
     web.add(H, "/Public/Notice/Search", lambda req: (captured.append(1), httpx.Response(200))[1])
     client = make_client(web)
-    items = build_collector("custom", client).fetch(source())
-    assert items == []
+    with pytest.raises(FetchError, match="has no __RequestVerificationToken"):
+        build_collector("custom", client).fetch(source())
     assert captured == []
-    assert "requestverificationtoken" in caplog.text.lower() or "token" in caplog.text.lower()
 
 
 def test_config_validation():
@@ -454,3 +454,114 @@ def test_empty_search_result_returns_no_items():
     client = make_client(web)
     items = build_collector("custom", client).fetch(source())
     assert items == []
+
+
+# --- late page failures return partial results --------------------------------
+
+
+def _paged_search_handler(page_responses):
+    """Return a handler that serves different responses per PageIndex."""
+    def handler(req: httpx.Request):
+        body = json.loads(req.content)
+        page_idx = body["PageIndex"]
+        if page_idx < len(page_responses):
+            return page_responses[page_idx]
+        return httpx.Response(200, text="", headers={
+            "content-type": "text/html",
+        })
+    return handler
+
+
+def test_late_page_500_returns_earlier_items(caplog):
+    """Page 0 OK, page 1 returns 500 -> return page-0 items, log warning."""
+    web = ungm_web()
+    web.add(H, "/Public/Notice/Search", _paged_search_handler([
+        httpx.Response(200, text=RESULTS_PAGE, headers={
+            "content-type": "text/html",
+        }),
+        httpx.Response(500, text="Internal Server Error"),
+    ]))
+    client = make_client(web)
+    cfg = {"collector": "ungm_notices", "options": {"countries": [2462], "max_pages": 5}}
+    with caplog.at_level(logging.WARNING, logger="blackkite.collectors.ungm"):
+        items = build_collector("custom", client).fetch(source(cfg))
+    assert len(items) == 3
+    assert "page 1" in caplog.text.lower() or "page 1" in caplog.text
+    assert "500" in caplog.text
+
+
+def test_late_page_302_returns_earlier_items(caplog):
+    """Page 0 OK, page 1 returns 302 -> return page-0 items, log warning with location."""
+    web = ungm_web()
+    web.add(H, "/Public/Notice/Search", _paged_search_handler([
+        httpx.Response(200, text=RESULTS_PAGE, headers={
+            "content-type": "text/html",
+        }),
+        httpx.Response(302, headers={"location": "/Home/InternalError"}),
+    ]))
+    client = make_client(web)
+    cfg = {"collector": "ungm_notices", "options": {"countries": [2462], "max_pages": 5}}
+    with caplog.at_level(logging.WARNING, logger="blackkite.collectors.ungm"):
+        items = build_collector("custom", client).fetch(source(cfg))
+    assert len(items) == 3
+    assert "/Home/InternalError" in caplog.text
+
+
+def test_page0_500_still_raises():
+    """Page 0 returning 500 still raises FetchError (not swallowed)."""
+    web = ungm_web()
+    web.add(H, "/Public/Notice/Search", _paged_search_handler([
+        httpx.Response(500, text="Internal Server Error"),
+    ]))
+    client = make_client(web)
+    with pytest.raises(FetchError, match="500"):
+        build_collector("custom", client).fetch(source())
+
+
+def test_page0_302_still_raises():
+    """Page 0 returning 302 still raises FetchError."""
+    web = ungm_web()
+    web.add(H, "/Public/Notice/Search", _paged_search_handler([
+        httpx.Response(302, headers={"location": "/Home/InternalError"}),
+    ]))
+    client = make_client(web)
+    with pytest.raises(FetchError, match="302"):
+        build_collector("custom", client).fetch(source())
+
+
+# --- token page failures propagate --------------------------------------------
+
+
+def test_token_page_fetch_error_propagates():
+    """If the token page GET fails (e.g. 500), FetchError propagates from fetch."""
+    web = FakeWeb()
+    web.add(H, "/Public/Notice", httpx.Response(500, text="down"))
+    web.add(H, "/Public/Notice/Search", lambda req: httpx.Response(200, text=""))
+    client = make_client(web)
+    with pytest.raises(FetchError):
+        build_collector("custom", client).fetch(source())
+
+
+def test_empty_token_value_raises_fetch_error():
+    """Token input exists but has an empty value attribute."""
+    empty_value_page = (
+        '<html><body><form>'
+        '<input name="__RequestVerificationToken" value="">'
+        '</form></body></html>'
+    )
+    web = ungm_web(token_page=empty_value_page)
+    client = make_client(web)
+    with pytest.raises(FetchError, match="has no __RequestVerificationToken"):
+        build_collector("custom", client).fetch(source())
+
+
+# --- parse_deadline GMT -0.30 ------------------------------------------------
+
+
+def test_parse_deadline_gmt_negative_0_30():
+    """'(GMT -0.30)' -> UTC offset -00:30."""
+    from datetime import timedelta as td
+    result = parse_deadline("09-Dec-2026 17:00 (GMT -0.30)")
+    assert result == "2026-12-09T17:00:00-00:30"
+    dt = datetime.fromisoformat(result)
+    assert dt.utcoffset() == -td(minutes=30)

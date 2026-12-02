@@ -222,8 +222,6 @@ class UngmNoticesCollector:
         opts = self.options
 
         token = self._get_token(source)
-        if token is None:
-            return []
 
         post_headers = {
             "RequestVerificationToken": token,
@@ -269,15 +267,29 @@ class UngmNoticesCollector:
 
             if resp.status in (301, 302, 303, 307, 308):
                 location = resp.headers.get("location", "")
-                raise FetchError(
-                    f"UNGM search redirected (HTTP {resp.status}) to {location}"
+                if page_idx == 0:
+                    raise FetchError(
+                        f"UNGM search redirected (HTTP {resp.status}) to {location}"
+                    )
+                log.warning(
+                    "UNGM search page %d redirected (HTTP %d) to %s; "
+                    "returning %d items from earlier pages",
+                    page_idx, resp.status, location, len(items),
                 )
+                break
 
             if resp.status != 200:
-                snippet = re.sub(r"\s+", " ", resp.text[:500]).strip()
-                raise FetchError(
-                    f"UNGM search returned HTTP {resp.status}: {snippet}"
+                snippet = re.sub(r"\s+", " ", resp.text[:200]).strip()
+                if page_idx == 0:
+                    raise FetchError(
+                        f"UNGM search returned HTTP {resp.status}: {snippet}"
+                    )
+                log.warning(
+                    "UNGM search page %d returned HTTP %d: %s; "
+                    "returning %d items from earlier pages",
+                    page_idx, resp.status, snippet, len(items),
                 )
+                break
 
             tree = LexborHTMLParser(resp.text)
             rows = tree.css("div.tableRow.dataRow")
@@ -298,26 +310,24 @@ class UngmNoticesCollector:
 
         return items
 
-    def _get_token(self, source) -> str | None:
-        try:
-            resp = self.client.get(
-                NOTICE_PAGE, delay=source.rate_limit, use_cache=False,
-            )
-        except FetchError:
-            log.error("UNGM notice page not reachable; no items collected")
-            return None
-
+    def _get_token(self, source) -> str:
+        resp = self.client.get(
+            NOTICE_PAGE, delay=source.rate_limit, use_cache=False,
+        )
         tree = LexborHTMLParser(resp.text)
         token_input = tree.css_first(
             'input[name="__RequestVerificationToken"]'
         )
         if token_input is None:
-            log.error(
-                "UNGM notice page has no __RequestVerificationToken; "
-                "no items collected"
+            raise FetchError(
+                "UNGM notice page has no __RequestVerificationToken"
             )
-            return None
-        return token_input.attributes.get("value")
+        value = (token_input.attributes.get("value") or "").strip()
+        if not value:
+            raise FetchError(
+                "UNGM notice page has no __RequestVerificationToken"
+            )
+        return value
 
     @staticmethod
     def _to_raw_item(
