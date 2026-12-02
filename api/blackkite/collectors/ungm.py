@@ -32,9 +32,18 @@ _DEADLINE_RE = re.compile(
     r"\(GMT\s*([+-]?\d+(?:\.\d+)?)\)"
 )
 _PUBLISHED_FMT = "%d-%b-%Y"
+_MONTHS_EN = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
 
 
 # --- date helpers (pure, easy to test) ----------------------------------------
+
+
+def format_dd_mon_yyyy(dt: datetime) -> str:
+    """Format as dd-Mon-yyyy with fixed English month names (locale-independent)."""
+    return f"{dt.day:02d}-{_MONTHS_EN[dt.month - 1]}-{dt.year:04d}"
 
 
 def parse_deadline(text: str | None) -> str | None:
@@ -220,26 +229,52 @@ class UngmNoticesCollector:
         seen: set[str] = set()
         max_pages = 1 if self.preview else opts.max_pages
 
+        today = format_dd_mon_yyyy(self.now())
+        country_ids = [str(c) for c in opts.countries]
+
         for page_idx in range(max_pages):
             body = {
                 "PageIndex": page_idx,
                 "PageSize": opts.page_size,
-                "Countries": opts.countries,
+                "Title": "",
+                "Description": "",
+                "Reference": "",
+                "PublishedFrom": "",
+                "PublishedTo": today,
+                "DeadlineFrom": today,
+                "DeadlineTo": "",
+                "Countries": country_ids,
+                "Agencies": [],
+                "UNSPSCs": [],
+                "NoticeTypes": [],
+                "SortField": "Deadline",
+                "SortAscending": True,
+                "isPicker": False,
+                "IsSustainable": False,
                 "IsActive": opts.active_only,
+                "NoticeDisplayType": None,
+                "TypeOfCompetitions": [],
             }
 
             resp = self.client.post_json(
                 SEARCH_URL, body, post_headers, delay=source.rate_limit,
             )
 
-            if resp.status == 400:
-                log.warning(
-                    "UNGM rejected anti-forgery token (400); stopping"
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location", "")
+                log.error(
+                    "UNGM search redirected (HTTP %d) to %s; stopping",
+                    resp.status, location,
                 )
                 break
 
-            if resp.status >= 400:
-                raise FetchError(f"HTTP {resp.status} from {SEARCH_URL}")
+            if resp.status != 200:
+                snippet = re.sub(r"\s+", " ", resp.text[:500]).strip()
+                log.warning(
+                    "UNGM search returned HTTP %d: %s; stopping",
+                    resp.status, snippet,
+                )
+                break
 
             tree = LexborHTMLParser(resp.text)
             rows = tree.css("div.tableRow.dataRow")

@@ -2,13 +2,21 @@
 
 import json
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 import pytest
 
 from blackkite.collectors.registry import build_collector, validate_config
-from blackkite.collectors.ungm import parse_deadline, parse_notice_row, parse_published
+from blackkite.collectors.ungm import (
+    UngmNoticesCollector,
+    UngmNoticesOptions,
+    format_dd_mon_yyyy,
+    parse_deadline,
+    parse_notice_row,
+    parse_published,
+)
 from blackkite.db.models import Source
 from tests.fakes import FakeWeb, make_client
 
@@ -183,6 +191,7 @@ def test_parse_row_no_title_returns_none():
 
 
 def test_collector_fetches_token_and_posts_with_correct_headers():
+    fixed_now = datetime(2026, 12, 2, 10, 0, tzinfo=UTC)
     web = ungm_web()
     captured_posts = []
 
@@ -195,7 +204,9 @@ def test_collector_fetches_token_and_posts_with_correct_headers():
     web.add(H, "/Public/Notice/Search", search_with_capture)
 
     client = make_client(web)
-    items = build_collector("custom", client).fetch(source())
+    opts = UngmNoticesOptions(countries=[2462])
+    collector = UngmNoticesCollector(client, opts, now=lambda: fixed_now)
+    items = collector.fetch(source())
 
     assert len(items) == 3
 
@@ -207,9 +218,19 @@ def test_collector_fetches_token_and_posts_with_correct_headers():
     assert post_req.headers.get("referer") == "https://www.ungm.org/Public/Notice"
 
     body = json.loads(post_req.content)
-    assert body["Countries"] == [2462]
+    assert body["Countries"] == ["2462"]
     assert body["IsActive"] is True
     assert body["PageSize"] == 15
+    assert body["SortField"] == "Deadline"
+    assert body["SortAscending"] is True
+    assert body["isPicker"] is False
+    assert body["IsSustainable"] is False
+    assert body["NoticeDisplayType"] is None
+    assert body["PublishedTo"] == "02-Dec-2026"
+    assert body["DeadlineFrom"] == "02-Dec-2026"
+    assert body["Title"] == ""
+    assert body["Agencies"] == []
+    assert body["TypeOfCompetitions"] == []
 
 
 def test_collector_items_have_correct_fields():
@@ -330,3 +351,45 @@ def test_all_http_is_mocked():
     build_collector("custom", client).fetch(source())
     for req in web.requests:
         assert req.headers["host"] == H
+
+
+# --- format_dd_mon_yyyy -------------------------------------------------------
+
+
+def test_format_dd_mon_yyyy():
+    assert format_dd_mon_yyyy(datetime(2026, 1, 5)) == "05-Jan-2026"
+    assert format_dd_mon_yyyy(datetime(2026, 12, 25)) == "25-Dec-2026"
+    assert format_dd_mon_yyyy(datetime(2027, 6, 1)) == "01-Jun-2027"
+
+
+# --- error handling -----------------------------------------------------------
+
+
+def test_302_redirect_treated_as_failure(caplog):
+    web = ungm_web()
+
+    def redirect_handler(req: httpx.Request):
+        return httpx.Response(302, headers={
+            "location": "/Home/InternalError",
+        })
+
+    web.add(H, "/Public/Notice/Search", redirect_handler)
+    client = make_client(web)
+    items = build_collector("custom", client).fetch(source())
+    assert items == []
+    assert "302" in caplog.text
+    assert "/Home/InternalError" in caplog.text
+
+
+def test_non_200_logs_status_and_body_snippet(caplog):
+    web = ungm_web()
+
+    def error_handler(req: httpx.Request):
+        return httpx.Response(403, text="Access Denied: you are blocked")
+
+    web.add(H, "/Public/Notice/Search", error_handler)
+    client = make_client(web)
+    items = build_collector("custom", client).fetch(source())
+    assert items == []
+    assert "403" in caplog.text
+    assert "Access Denied" in caplog.text

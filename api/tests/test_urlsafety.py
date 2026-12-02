@@ -98,11 +98,14 @@ def test_transport_pins_connection_to_checked_address():
     with httpx.Client(transport=t) as c:
         r = c.get("https://example.org/x?y=1")
     assert r.text == "ok"
+    # Inner transport sees the pinned IP
     req = seen[0]
     assert req.url.host == PUBLIC
     assert req.url.path == "/x" and req.url.query == b"y=1"
     assert req.headers["host"] == "example.org"
     assert req.extensions["sni_hostname"] == "example.org"
+    # Caller sees the original hostname (cookie bookkeeping)
+    assert r.request.url.host == "example.org"
 
 
 def test_transport_rechecks_at_connect_time_dns_rebinding():
@@ -122,6 +125,32 @@ def test_transport_rechecks_at_connect_time_dns_rebinding():
     with httpx.Client(transport=t) as c, pytest.raises(UnsafeURL):
         c.get("https://rebind.example/")
     assert calls == []
+
+
+def test_cookies_stored_under_hostname_not_ip():
+    """Regression: cookies must be filed under the hostname, not the resolved IP."""
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path == "/set":
+            return httpx.Response(
+                200, text="ok",
+                headers={"set-cookie": "session=abc; path=/"},
+            )
+        cookie = request.headers.get("cookie", "")
+        return httpx.Response(200, text=cookie)
+
+    t = GuardedTransport(httpx.MockTransport(handler), resolver=fixed(PUBLIC))
+    with httpx.Client(transport=t) as c:
+        c.get("https://example.org/set")
+        r = c.get("https://example.org/check")
+    assert "session=abc" in r.text
+    # Inner transport still connects to the pinned IP
+    for req in seen:
+        assert req.url.host == PUBLIC
+        assert req.headers["host"] == "example.org"
+        assert req.extensions["sni_hostname"] == "example.org"
 
 
 def test_transport_blocks_redirect_to_internal_address():
