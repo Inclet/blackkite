@@ -155,14 +155,22 @@ class GuardedTransport(httpx.BaseTransport):
         url = str(request.url)
         scheme, host, port = check_url(url)
         address = resolve_public(host, port, self.resolver)[0]
-        if _ip_literal(host) is None:
-            ip_host = str(address)
-            request.url = request.url.copy_with(host=ip_host)
-            request.extensions = {**request.extensions, "sni_hostname": host}
-            # httpx already set Host from the original URL; keep it explicit.
-            default_port = 443 if scheme == "https" else 80
-            request.headers["Host"] = host if port == default_port else f"{host}:{port}"
-        return self.inner.handle_request(request)
+        if _ip_literal(host) is not None:
+            return self.inner.handle_request(request)
+        ip_host = str(address)
+        default_port = 443 if scheme == "https" else 80
+        host_header = host if port == default_port else f"{host}:{port}"
+        pinned = httpx.Request(
+            method=request.method,
+            url=request.url.copy_with(host=ip_host),
+            headers=request.headers,
+            stream=request.stream,
+            extensions={**request.extensions, "sni_hostname": host},
+        )
+        pinned.headers["Host"] = host_header
+        response = self.inner.handle_request(pinned)
+        response.request = request
+        return response
 
     def close(self) -> None:
         self.inner.close()
